@@ -56,8 +56,9 @@ timestamping** establishing historical ordering:
   `source_pk_hash` alongside the UTXO set in `chainstate`) via a
   `PFX_MIGRATIONS` state-transition output.
 - **Delay:** Newly registered or superseded migration authority becomes
-  eligible to authorize spending after tick-normalized, age-sensitive waiting
-  periods, giving holders time to detect and contest competing claims.
+  eligible to authorize spending as the revealed record ages backward from its
+  reveal height toward genesis (unlocking progressively older UTXOs over
+  time), giving holders time to detect and contest competing claims.
 - **Challenge:** An earlier valid commitment may supersede a later registered
   commitment at any time. Priority is determined strictly by immutable
   blockchain creation ordering rather than reveal order.
@@ -85,9 +86,10 @@ independently or factored into companion CHIPs:
    seed-/backup-based recovery profiles.
 2. **Consensus migration state & priority arbitration** (core PQKM): persistent
    single-hop `migrations_db` state partition (`'M' || source_pk_hash` in
-   `chainstate`), `105 B` self-archiving `PFX_MIGRATIONS` outputs, block-start
-   snapshot semantics, `CHIP-2025-03` tick-normalized maturity and challenge
-   windows, and fixed-size, 56-byte eligibility aggregates.
+   `chainstate`), `101 B` self-archiving `PFX_MIGRATIONS` outputs, block-start
+   snapshot semantics, `CHIP-2025-03` tick-normalized maturity and
+   age-proportional challenge windows, and fixed-size, 52-byte eligibility
+   aggregates.
 3. **Supplementary authorization & generalized transaction envelope**
    (companion-CHIP candidate): an `outer_version = 5` Merkle-root transaction
    envelope enclosing a legacy body using the existing v1/v2 serialization,
@@ -309,8 +311,8 @@ is a 48-byte high-entropy secret known only to the holder, and
 Analogous to how CashTokens (`CHIP-2022-02`) uses byte-0 prefix `0xef` to
 partition token state inside the UTXO database, PQKM uses a reserved byte-0
 output prefix `PFX_MIGRATIONS` (codepoint `TBD_2`, e.g., `0xee`) to drive a
-persistent, fixed-width consensus state partition `migrations_db` (144-byte
-logical record: 48-byte key + 96-byte value) indexed by `source_pk_hash`
+persistent, fixed-width consensus state partition `migrations_db` (140-byte
+logical record: 48-byte key + 92-byte value) indexed by `source_pk_hash`
 inside `chainstate` (e.g., key prefix `'M' || source_pk_hash`, updated
 atomically in the same per-block DB batch; splitting `'M'` into a separate
 DB or column family is an implementation detail), with deterministic rollback
@@ -323,8 +325,7 @@ across chain reorganizations:
 | commit_height | 4 bytes | uint32 LE, creation height of revealed commitment UTXO |
 | commit_txid | 32 bytes | TXID creating the revealed commitment UTXO |
 | commit_vout | 4 bytes | uint32 LE, output index of the commitment UTXO |
-| first_reveal_height | 4 bytes | uint32 LE, block height of initial reveal for key |
-| last_reveal_height | 4 bytes | uint32 LE, block height of most recent reveal/supersession |
+| reveal_height | 4 bytes | uint32 LE, block height of active reveal/supersession (resets aging) |
 
 **Ordering vs. Duration (`CHIP-2025-03` Compatibility):** Raw block height
 determines **which came first**; `CHIP-2025-03` 1-second ticks
@@ -348,7 +349,7 @@ determines **which came first**; `CHIP-2025-03` 1-second ticks
   coinbase maturity under `CHIP-2025-03`: 100 ten-minute blocks or 1,000
   one-minute blocks). Its purpose is reorg protection between commitment
   publication and reveal disclosure—not primary dispute resolution.
-- **`PFX_MIGRATIONS` state-transition output (105 bytes, self-archiving):**
+- **`PFX_MIGRATIONS` state-transition output (101 bytes, self-archiving):**
   Each valid `OP_CRYPTOCOMMIT` reveal at input `i` enforces a paired,
   tokenless, unspendable output at `outputs[i]` (never inserted into the
   spendable `'C'` UTXO map; no new Script opcode required), and any
@@ -361,28 +362,27 @@ determines **which came first**; `CHIP-2025-03` 1-second ticks
   || source_pk_hash (48B)
   || target_pk_hash (48B)
   || commit_height (4B LE)
-  || first_reveal_height (4B LE)
   ```
 
-  Carrying `commit_height` and `first_reveal_height` (`+8 B`) makes every
-  reveal transaction self-archiving for future single-TX SPV restoration
-  ([analysis/state-archival.md](analysis/state-archival.md)) without requiring
-  wallets to predict the containing block height `H`:
+  Carrying `commit_height` (`+4 B`) makes every reveal transaction uniformly
+  self-archiving for future single-TX SPV restoration
+  ([analysis/state-archival.md](analysis/state-archival.md))—using the exact
+  same encoding on Genesis and Transition without requiring wallets to predict
+  the containing block height `H`:
   - **Genesis (`source_pk_hash` absent from `H - 1` `migrations_db`):**
-    `outputs[i]` MUST encode `commit_height = O.height`,
-    `first_reveal_height = 0` (consensus stores `first_reveal_height = H` and
-    `last_reveal_height = H`), and `value >= MIN_MIGRATION_INSERT_BURN`
+    `outputs[i]` MUST encode `commit_height = O.height` and
+    `value >= MIN_MIGRATION_INSERT_BURN`
     (candidate `10000` satoshis, subject to economic evaluation, to bound
     permanent consensus state growth even against miners; this voluntary state
-    cost never reduces or confiscates legacy holdings).
+    cost never reduces or confiscates legacy holdings); consensus stores
+    `reveal_height = H`.
   - **Transition / Overwrite (`source_pk_hash` present in `H - 1` and
     `Priority(new) < Priority(old)`):** Spending `OP_CRYPTOCOMMIT` overwrites
     `'M' || source_pk_hash` directly—**no input referencing prior migration
     state is required**, preventing mempool pinning or front-running against
-    honest supersessions. `outputs[i]` MUST encode `commit_height = O_new.height`,
-    `first_reveal_height = old.first_reveal_height` (strictly nonzero), and
-    `value >= 0`; consensus updates `last_reveal_height = H` and records the
-    prior record in block undo data.
+    honest supersessions. `outputs[i]` MUST encode `commit_height = O_new.height`
+    and `value >= 0`; consensus sets `reveal_height = H` (resetting the
+    record's backward-aging timer) and records the prior record in block undo data.
   - **Termination:** Voluntary deletion of a migration record is **forbidden**
     (preserving monotonic historical priority `R2`). Expiring hot storage for
     long-inactive keys is permitted only via future recoverable archival
@@ -425,38 +425,46 @@ eager path-flattening DoS):
   tags from permitted spend policies—e.g., under `CHIP-2026-06` v0.3's launch
   policy, compound `secp256k1 + SLH-DSA-128s` is permitted while standalone
   `0x08` is not).
-- **Tick-normalized age-sensitive challenge windows:** Let `T_u = T(utxo_height)`,
-  `T_f = T(M.first_reveal_height)`, and `T_l = T(M.last_reveal_height)`
+- **Tick-normalized age-proportional challenge windows (backward aging):**
+  Conceptually, once a migration record is revealed at block height
+  `M.reveal_height`, it ages *backward* from its reveal date toward the genesis
+  block at speed `AGE_SPEED` (e.g., `k = 2`: 1 day waited unlocks 2 days of
+  historical coin dormancy), unlocking progressively older UTXOs the longer it
+  sits uncontested—and resetting to `H` whenever an even older commitment
+  supersedes it. Let `T_u = T(utxo_height)` and `T_r = T(M.reveal_height)`
   evaluated in unsigned 64-bit arithmetic. Each hop requires:
 
   ```text
-  T(H_spend) >= max(T_f + W(T_u, T_f), T_l + W_reset)
+  W(T_u, T_r) = clamp(floor(max(0, T_r - T_u) / AGE_SPEED), W_min, W_max)
+  T(H_spend) >= T_r + W(T_u, T_r)
   ```
 
-| Target UTXO Age Class | Condition (Raw Height / Ticks) | Candidate Window W (Ticks) | Nominal Duration |
-| --- | --- | --- | --- |
-| Ancient (2009–2012) | utxo_height <= 214000 | 63,072,000–94,608,000 | ~24–36 months |
-| Dormant (at least 2 years at reveal) | utxo_height > 214000 and T_f >= T_u + 63,072,000 | 31,536,000 | ~12 months |
-| Recently active | All other UTXOs | 7,776,000 | ~3 months |
-| Contention reset (W_reset) | Applied from last_reveal_height (W_reset <= W_recent) | 2,592,000–7,776,000 | ~1–3 months |
+| Parameter / UTXO Dormancy at Reveal | Candidate Value / Formula | Nominal Duration (k = 2) |
+| --- | --- | --- |
+| `AGE_SPEED` (`k`) | `1` or `2` (candidate: `2`, i.e. 1 day wait per 2 days dormancy) | — |
+| Minimum floor (`W_min`) | `2,592,000–7,776,000` ticks (new / recently active UTXOs) | ~1–3 months |
+| 2-year dormant UTXO | `(T_r - T_u) / 2` | ~1 year |
+| 5-year dormant UTXO | `(T_r - T_u) / 2` | ~2.5 years |
+| Optional ceiling (`W_max`) | `94,608,000–157,680,000` ticks (or uncapped; subject to review) | ~3–5 years |
 
-- **Exact 56-byte eligibility aggregate:** Because `W(T_u, T_f)` is monotonically
-  nondecreasing in `T_f` for any fixed `T_u`, and `HeightToTick` is strictly
-  increasing in height, evaluating all hops `M_0 .. M_{k-1}` reduces exactly to
-  checking `F_max = max_i(M_i.first_reveal_height)` and
-  `L_max = max_i(M_i.last_reveal_height)`:
+- **Exact 52-byte eligibility aggregate:** Because `W(T_u, T_r)` is monotonically
+  nondecreasing in `T_r` for any fixed `T_u`, and `HeightToTick` is strictly
+  increasing in height, `T_r + W(T_u, T_r)` is strictly increasing in `T_r`.
+  Evaluating all hops `M_0 .. M_{d-1}` therefore reduces **exactly** to
+  checking `R_max = max_i(M_i.reveal_height)`:
 
   ```text
-  T(H_spend) >= max(T(F_max) + W(T_u, T(F_max)), T(L_max) + W_reset)
+  T(H_spend) >= T(R_max) + W(T_u, T(R_max))
   ```
 
-  Pass 1 therefore collapses each resolved entry into a fixed-size, 56-byte
-  eligibility aggregate `(terminal_pk_hash, F_max, L_max)`, making Pass 2
+  Pass 1 therefore collapses each resolved entry into a fixed-size, 52-byte
+  eligibility aggregate `(terminal_pk_hash, R_max)`, making Pass 2
   eligibility checks `O(1)` regardless of migration depth (this aggregate is
   sufficient for terminal identity and challenge-window evaluation, not by
   itself for hop-budget accounting or cache dependency tracking). *(If a future
   upgrade adds a non-monotonic acceleration rule, Pass 1 falls back to tracking
-  per-class effective deadlines directly.)*
+  per-class effective deadlines directly—e.g., an extra scalar in the
+  aggregate.)*
 - **Operational liquidity lifecycle:**
 
 | Key State (H - 1 snapshot) | Ordinary Inline Auth | Migrated Replacement Auth |
@@ -531,7 +539,7 @@ transaction envelope** (`outer_version = 5`, non-coinbase only):
     1. **Pass 1:** Canonical parse (strict sorting, minimal `CompactSize`, no
        duplicates/empty leaves), pre-DB early rejection (`W_sigs.sig_count`,
        merge-scan matching `NW_migrations` to `W_sigs`), density-bounded
-       `migrations_db` resolution into 56-byte eligibility aggregates, and
+       `migrations_db` resolution into 52-byte eligibility aggregates, and
        terminal-policy verification.
     2. **Pass 2:** Parallelizable input script execution against the `H - 1`
        snapshot with exact `CHIP-2021-05` `hashDigestIterations` and lookup
@@ -574,7 +582,7 @@ pqkm/
 │   ├── commitments.md                # [Active Research] Phase 1 commitment format & OP_CRYPTOCOMMIT (PQR Step 3)
 │   ├── migration-state.md            # [Planned] migrations_db state machine, snapshots, undo & serialization
 │   ├── reveal.md                     # [Planned] OP_CRYPTOCOMMIT -> PFX_MIGRATIONS reveal & mempool policy
-│   ├── challenge-windows.md          # [Planned] Tick-normalized windows & 56-byte eligibility aggregates
+│   ├── challenge-windows.md          # [Planned] Backward-aging tick windows & 52-byte eligibility aggregates
 │   ├── authorization.md              # [Planned] Unified OP_*SIG semantics, compound keys & OP_SIGHASH parity
 │   └── activation.md                 # [Planned] Phased gates & separate scheme-deprecation interface
 ├── wallet/                           # Interoperable wallet & recovery standards (PQR Steps 3-4)
@@ -694,7 +702,7 @@ decoupled tracks:
    `BYTES_PER_MIGRATION_HOP` removes the fixed eight-hop limit, transaction
    size limits still impose a practical depth ceiling. Evaluate whether
    dynamic-tree in-memory indexing (e.g., Link-Cut Trees with `O(log N)`
-   resolution and subtree `(F_max, L_max)` aggregates) is ever warranted or if
+   resolution and subtree `R_max` aggregates) is ever warranted or if
    density-bounded walks are sufficient in practice.
 2. **Hardware-wallet `sig_mode = 0x02` freeze:** Validate concrete
    `virtual_prev_tx`/`virtual_tx` templates (e.g., `OP_RETURN` vs. two-output
@@ -740,10 +748,19 @@ decoupled tracks:
     target relationships.
 11. **Recoverable migration-state archival:** Evaluate expiring long-inactive
     `migrations_db` records into authenticated blockchain history (leveraging
-    self-archiving 105-byte `PFX_MIGRATIONS` outputs or optional compact
+    self-archiving 101-byte `PFX_MIGRATIONS` outputs or optional compact
     archive transactions) with permissionless SPV restoration, comparing compact 52-byte
     authoritative locators against zero-residual-state post-deprecation
     eviction. See [analysis/state-archival.md](analysis/state-archival.md).
+12. **Commit-age acceleration (`T_c - T_u` unproven gap):** Because no
+    post-`commit_height` commitment can supersede an earlier one, evaluate
+    bounding backward aging to the unproven gap `max(0, T(commit_height) - T_u)`
+    instead of `max(0, T_r - T_u)`. This lets early commitments unlock UTXOs
+    faster without requiring any consensus Q-Day checkpoint (while keeping
+    classical-theft protection over `[T_u, T_c]` and floor `W_min`), subject to
+    evaluating multi-hop staging-key interactions (where Hop 2 is committed
+    later than Hop 1) and chain-level `W_max` / 60-byte `(terminal_pk_hash,
+    R_max, S_max)` aggregate semantics.
 
 ## References
 
@@ -797,12 +814,12 @@ decoupled tracks:
     - Updated title and ID to *CHIP-2026-12_PQKM: Post-Quantum Key Migration for Bitcoin Cash*, explicitly linking to `CHIP-2026-12_PQR` v1.0 and adding formal Design Requirements (R1–R18), a Liveness & Operational Assumptions subsection, and a Specification & Implementation Status table.
     - **Modular architecture & companion-CHIP boundaries:** Refactored `readme.md` into an architectural overview and specification index separating Phase 1 commitments/recovery, core consensus migration state, and the generalized transaction envelope.
     - **Faster Blocks (`CHIP-2025-03`) tick integration:** Separated raw block height (immutable commitment priority) from 1-second ticks (`COMMIT_MATURITY_TICKS = 60000` and tick-normalized age-sensitive challenge windows).
-    - **Uniform SHA-384 commitment & identity digests (2026-12-17 / 2026-12-19):** Upgraded `m`, `C`, `source_pk_hash`, and `target_pk_hash` to SHA-384 and widened `secret` to 48 bytes (50-byte `OP_CRYPTOCOMMIT` outputs, 144-byte logical `migrations_db` records, 56-byte eligibility aggregates), aligning `sig_mode = 0x00` with `CHIP-2026-06` v0.4 `OP_CHECKDATASIG` semantics (`SHA-256(m)` internal to `secp256k1`, pure `00 || 00 || m` for `SLH-DSA`); added mainnet vs. non-mainnet domain tags and tightened `SC-2`, `SC-3`, `SC-6`, `SC-9`, and `sig_mode = 0x02` criteria.
-    - **`PFX_MIGRATIONS` state-partition outputs (2026-12-19):** Replaced `OP_CRYPTOMIGRATE` with a CashTokens-style byte-0 `PFX_MIGRATIONS` output (`105 B`, including `+8 B` self-archiving `commit_height || first_reveal_height` with `0` on Genesis), formalizing Genesis/Transition/Termination rules over the `source_pk_hash`-indexed `'M'` partition in `chainstate` without requiring prior-state inputs on overwrite.
-    - **Density-bounded remigration & 56-byte eligibility aggregates:** Replaced `MAX_MIGRATION_HOPS = 8` with a density-bounded per-TX hop budget (`BYTES_PER_MIGRATION_HOP`) over single-hop `migrations_db` edges and exact 56-byte monotonic eligibility aggregates `(terminal_pk_hash, F_max, L_max)` while keeping truly unbounded resolution open for further research.
+    - **Uniform SHA-384 commitment & identity digests (2026-12-17 / 2026-12-19):** Upgraded `m`, `C`, `source_pk_hash`, and `target_pk_hash` to SHA-384 and widened `secret` to 48 bytes (50-byte `OP_CRYPTOCOMMIT` outputs), aligning `sig_mode = 0x00` with `CHIP-2026-06` v0.4 `OP_CHECKDATASIG` semantics (`SHA-256(m)` internal to `secp256k1`, pure `00 || 00 || m` for `SLH-DSA`); added mainnet vs. non-mainnet domain tags and tightened `SC-2`, `SC-3`, `SC-6`, `SC-9`, and `sig_mode = 0x02` criteria.
+    - **`PFX_MIGRATIONS` state-partition outputs & backward-aging windows (2026-12-19):** Replaced `OP_CRYPTOMIGRATE` with a uniform `101 B` self-archiving byte-0 `PFX_MIGRATIONS` output (`PFX_MIGRATIONS || source_pk_hash || target_pk_hash || commit_height`) driving the `'M'` partition in `chainstate` without prior-state inputs on overwrite, and replaced the 3-tier step table + `first_reveal_height`/`W_reset` with continuous backward-aging proportional windows (`W(T_u, T_r) = clamp(floor(max(0, T_r - T_u) / AGE_SPEED), W_min, W_max)`), shrinking records to `140 B` and eligibility aggregates to `52 B` (`(terminal_pk_hash, R_max)`).
+    - **Density-bounded remigration:** Replaced `MAX_MIGRATION_HOPS = 8` with a density-bounded per-TX hop budget (`BYTES_PER_MIGRATION_HOP`) over single-hop `migrations_db` edges while keeping truly unbounded resolution open for further research.
     - **Indivisible compound identities & `CHIP-2026-06` v0.3 alignment:** Specified atomic migration identity over complete serialized public-key elements, distinguished recognized registry tags from permitted active authorization policies, and aligned `OP_SIGHASH` composability.
     - **Outer transaction envelope & tagged `sig_binding`:** Upgraded the candidate extension to an `outer_version = 5` envelope enclosing `inner_version` (`1` or `2`) for exact `OP_TXVERSION` and BIP-143 preimage compatibility, and added `sig_binding` (`0x00` zero placeholders and `0x01` representation-preserving `SHA256(sig_body)` supplementary authorization).
-    - **Normative precision:** Reconciled liquidity lifecycle claims, added seed- vs. backup-recoverable wallet profiles and Phase 1 cross-wallet acceptance criteria, removed speculative legal provenance tables in favor of consensus-limit boundaries, and documented open research items (ZK seed-provenance acceleration, Q-Proof interoperability, external reveal sponsorship, migration cycles, and recoverable state archival in `analysis/state-archival.md`).
+    - **Normative precision:** Reconciled liquidity lifecycle claims, added seed- vs. backup-recoverable wallet profiles and Phase 1 cross-wallet acceptance criteria, removed speculative legal provenance tables in favor of consensus-limit boundaries, and documented open research items (ZK seed-provenance acceleration, Q-Proof interoperability, external reveal sponsorship, migration cycles, commit-age acceleration, and recoverable state archival in `analysis/state-archival.md`).
 - **v0.3 (WIP) – 2026-12-11**
     - Architectural rewrite replacing CashTokens NFTs, TXID unpacking, Path A/B partitioning, and challenge bonds with a dedicated consensus `migrations_db`, prunable byte-0 `OP_CRYPTOMIGRATE` outputs, multi-mode commitments, and a Merkle-root transaction extension with canonical dummies.
 - **v0.2 – 2026-12-04**

@@ -23,7 +23,7 @@ never migrated:
 2. Historical priority (`Priority(O)`) must continue to prevent a later
    compromised-key commitment from overriding an already established migration.
 
-At the same time, keeping full 144-byte migration records (under SHA-384
+At the same time, keeping full 140-byte migration records (under SHA-384
 identities) permanently resident in hot consensus state for keys untouched for
 a decade or more is an avoidable long-term storage burden.
 
@@ -44,7 +44,7 @@ overhead):
 | State Object | Unit Size | 10M Entries | 100M Entries | 1B Entries |
 | --- | --- | --- | --- | --- |
 | Unrevealed `OP_CRYPTOCOMMIT` UTXO (serialized output) | 59 B | 590 MB | 5.9 GB | 59 GB |
-| Active `migrations_db` record (48B key + 96B value) | 144 B | 1.44 GB | 14.4 GB | 144 GB |
+| Active `migrations_db` record (48B key + 92B value) | 140 B | 1.40 GB | 14.0 GB | 140 GB |
 | Archived locator (`source_pk_hash -> height`, Model 1) | 52 B | 520 MB | 5.2 GB | 52 GB |
 
 Two observations follow immediately:
@@ -77,7 +77,7 @@ A recoverable archival mechanism MUST preserve PQKM's core security properties:
    `Archive #1` and spending immediately under `C`.
 4. **No repeated fees or lost priority:** Restoring an authoritative archived
    record MUST preserve its original `(commit_height, commit_txid, commit_vout,
-   first_reveal_height, last_reveal_height)` and MUST NOT require a new
+   reveal_height)` and MUST NOT require a new
    `MIN_MIGRATION_INSERT_BURN` or a signature from `source_pk` or `target_pk`.
    Anyone with access to prunable blockchain history can submit the SPV proof.
 
@@ -87,18 +87,17 @@ No separate "archive hash" is needed: Bitcoin Cash blocks already authenticate
 every transaction via their Merkle root and proof-of-work header chain. Two
 on-chain encodings are worth comparing:
 
-### Baseline (Built-In): Self-Archiving `PFX_MIGRATIONS` Reveals (`105 B`)
+### Baseline (Built-In): Self-Archiving `PFX_MIGRATIONS` Reveals (`101 B`)
 
 Every valid reveal pairs an `OP_CRYPTOCOMMIT` input at `inputs[i]` (providing
-`commit_txid` and `commit_vout`) with a `105 B` `PFX_MIGRATIONS` output at
-`outputs[i]` inside a block at `last_reveal_height`:
+`commit_txid` and `commit_vout`) with a `101 B` `PFX_MIGRATIONS` output at
+`outputs[i]` inside a block at `reveal_height`:
 
 ```text
 PFX_MIGRATIONS (1B)
 || source_pk_hash (48B)
 || target_pk_hash (48B)
 || commit_height (4B LE)
-|| first_reveal_height (4B LE)   // 0 on Genesis -> effective height = tx block height
 ```
 
 | Record Field | Source in Self-Archiving Reveal |
@@ -108,11 +107,10 @@ PFX_MIGRATIONS (1B)
 | commit_height | 4-byte field in PFX_MIGRATIONS |
 | commit_txid | Paired reveal input outpoint |
 | commit_vout | Paired reveal input outpoint |
-| first_reveal_height | 4-byte field in PFX_MIGRATIONS (or containing block height if 0) |
-| last_reveal_height | Containing block height of reveal TX |
+| reveal_height | Containing block height of reveal TX |
 
 - **Pros:** Zero cleanup transactions, zero new opcodes, zero miner
-  coordination for archival. Spending `+8 B` per `PFX_MIGRATIONS` output at
+  coordination for archival. Spending `+4 B` per `PFX_MIGRATIONS` output at
   Phase 2 launch future-proofs every migration record for single-TX SPV
   recovery in a later upgrade, even if archival is not activated initially.
 - **Cons:** The SPV restoration payload must carry the full original reveal
@@ -124,7 +122,7 @@ PFX_MIGRATIONS (1B)
 
 When an active edge satisfies its inactivity threshold, consensus permits (or
 enforces via bounded cleanup) a dedicated transaction output replicating the
-exact 144-byte migration record:
+exact 140-byte migration record:
 
 ```text
 PFX_MIGRATION_ARCHIVE (1B)
@@ -133,8 +131,7 @@ PFX_MIGRATION_ARCHIVE (1B)
 || commit_height (4B LE)
 || commit_txid (32B)
 || commit_vout (4B LE)
-|| first_reveal_height (4B LE)
-|| last_reveal_height (4B LE)
+|| reveal_height (4B LE)
 ```
 
 - **Pros:** Tiny (~170–220 B) SPV restoration payload regardless of how large
@@ -152,7 +149,7 @@ is the latest authoritative one?
 
 ### Model 1: Compact Authoritative Locator (52 Bytes, Zero Security Regression)
 
-When an active 144-byte record is archived, replace it in an
+When an active 140-byte record is archived, replace it in an
 `archived_migrations_db` table with a 52-byte entry:
 
 ```text
@@ -164,11 +161,11 @@ transaction or the latest `PFX_MIGRATIONS` reveal transaction, relying on
 PQKM's per-block uniqueness rule (at most one reveal or archive per
 `source_pk_hash` per block).
 
-- **Storage savings:** `144 B -> 52 B` (~63.9% logical reduction; `144 GB -> 52
+- **Storage savings:** `140 B -> 52 B` (~62.9% logical reduction; `140 GB -> 52
   GB` at 1B records).
 - **Immediate, zero-delay resurrection:** Because `authoritative_height` pins
   the exact latest consensus record, stale archives cannot match it. Submitting
-  the 1-TX SPV proof restores the full 144-byte record immediately with **no
+  the 1-TX SPV proof restores the full 140-byte record immediately with **no
   new challenge window**, and can even be bundled atomically inside a spending
   transaction (`NW_migration_restorations`).
 - **Pre-deprecation safe:** Works even while `source_pk`'s original scheme is
@@ -180,8 +177,7 @@ PQKM's per-block uniqueness rule (at most one reveal or archive per
   `(commit_height, commit_txid, commit_vout)`, a valid higher-priority
   supersession targeting an archived `source_pk_hash` MUST either first restore
   the archived record or atomically bundle its SPV restoration proof so
-  consensus can verify `Priority(new) < Priority(archived)` and preserve
-  `first_reveal_height`.
+  consensus can verify `Priority(new) < Priority(archived)`.
 
 ### Model 2: Zero-Residual-State Eviction (0 Bytes, Post-Deprecation Only)
 
@@ -190,14 +186,14 @@ permitted **only after `source_pk`'s original authorization scheme has been
 deprecated** (so an empty lookup cannot re-enable legacy inline spends) and
 after all challenge windows on the record have elapsed.
 
-- **Storage savings:** `144 B -> 0 B` (100% reduction in active consensus state
+- **Storage savings:** `140 B -> 0 B` (100% reduction in active consensus state
   for inactive post-deprecation records).
 - **Trade-offs introduced by forgetting membership:**
     - *Stale-archive risk:* Because consensus no longer tracks whether
       `Archive #2` (`commit_height = 100`) superseded `Archive #1`
       (`commit_height = 200`), resurrecting a record into an empty slot cannot
       safely grant zero-delay spendability; it requires either a short
-      resurrection dispute window (e.g., `W_reset`) so anyone holding a
+      resurrection dispute window (e.g., `W_min`) so anyone holding a
       higher-priority archive can overwrite it, or a global authenticated
       dictionary root.
     - *Monitoring obligation:* While evicted, an adversary with a CRQC can
@@ -241,7 +237,7 @@ writes. Instead:
 ## 7. Open Research Questions
 
 1. **Bounding SPV restoration payload sizes:** Because Phase 2 `PFX_MIGRATIONS`
-   outputs already include the `+8 B` self-archiving fields, evaluate whether
+   outputs already include the `+4 B` `commit_height` self-archiving field, evaluate whether
    reveal transactions need a size/batching cap (or whether an optional compact
    `PFX_MIGRATION_ARCHIVE` output is ever warranted) to keep future SPV
    restoration proofs small.
